@@ -8,7 +8,7 @@ import xgboost as xgb
 
 
 BUILDING_TYPE_MAP = {
-    "住宅大樓": "住宅大樓(11層含以下有電梯)",
+    "住宅大樓": "住宅大樓(11層含以上有電梯)",
     "華廈": "華廈(10層含以下有電梯)",
     "公寓": "公寓(5樓含以下無電梯)",
     "透天厝": "透天厝",
@@ -51,12 +51,6 @@ class HousePricePredictor:
         self.model_features = list(joblib.load(feature_path))
 
         self.base_model = None
-        self.sigma_model = None
-        self.standardized_residuals = None
-        self.global_residual_std = None
-        self.target_transform = "none"
-        self.n_mc = 2000
-
         self.mc_models = []
         self.model_low = None
         self.model_high = None
@@ -89,39 +83,6 @@ class HousePricePredictor:
                 if key in obj and self._is_predictor(obj[key]):
                     self.base_model = obj[key]
                     break
-
-            if self._is_predictor(obj.get("sigma_model")):
-                self.sigma_model = obj["sigma_model"]
-
-            if "target_transform" in obj and obj["target_transform"]:
-                self.target_transform = str(obj["target_transform"])
-
-            if "n_mc" in obj and obj["n_mc"] is not None:
-                self.n_mc = max(100, int(_safe_float(obj["n_mc"], 2000)))
-
-            if "standardized_residuals_log" in obj and obj["standardized_residuals_log"] is not None:
-                arr = np.asarray(obj["standardized_residuals_log"], dtype=float).ravel()
-                arr = arr[np.isfinite(arr)]
-                if arr.size > 0:
-                    self.standardized_residuals = arr
-                    self.target_transform = "log1p"
-
-            if "global_residual_std_log" in obj and obj["global_residual_std_log"] is not None:
-                val = _safe_float(obj["global_residual_std_log"], -1.0)
-                if val >= 0.0:
-                    self.global_residual_std = val
-                    self.target_transform = "log1p"
-
-            if self.standardized_residuals is None and "standardized_residuals" in obj and obj["standardized_residuals"] is not None:
-                arr = np.asarray(obj["standardized_residuals"], dtype=float).ravel()
-                arr = arr[np.isfinite(arr)]
-                if arr.size > 0:
-                    self.standardized_residuals = arr
-
-            if self.global_residual_std is None and "global_residual_std" in obj and obj["global_residual_std"] is not None:
-                val = _safe_float(obj["global_residual_std"], -1.0)
-                if val >= 0.0:
-                    self.global_residual_std = val
 
             if "alpha" in obj and obj["alpha"] is not None:
                 a = _safe_float(obj["alpha"], 0.10)
@@ -220,15 +181,7 @@ class HousePricePredictor:
                     except Exception:
                         pass
 
-            if (
-                self.sigma_model is not None
-                and self.standardized_residuals is not None
-                and self.global_residual_std is not None
-            ):
-                self.interval_source = (
-                    f"蒙地卡羅殘差模擬（N={self.n_mc}，{'log1p' if self.target_transform == 'log1p' else '線性'}）"
-                )
-            elif self.mc_models:
+            if self.mc_models:
                 self.interval_source = f"MC 集成模型（共 {len(self.mc_models)} 組）"
             elif self.model_low is not None and self.model_high is not None:
                 self.interval_source = "CQR 分位數模型"
@@ -256,6 +209,7 @@ class HousePricePredictor:
 
     def _init_shap_explainer(self, model):
         errors = []
+        # 嘗試 1：直接用 TreeExplainer 包模型
         try:
             explainer = shap.TreeExplainer(model)
             base_val = self._parse_base_value(explainer.expected_value)
@@ -263,6 +217,7 @@ class HousePricePredictor:
         except Exception as e1:
             errors.append(f"TreeExplainer(model): {type(e1).__name__}: {e1}")
 
+        # 嘗試 2：取出底層 booster 再用 TreeExplainer
         try:
             booster = model.get_booster() if hasattr(model, "get_booster") else model
             explainer = shap.TreeExplainer(booster)
@@ -274,6 +229,10 @@ class HousePricePredictor:
         return None, 0.0, " | ".join(errors)
 
     def _get_shap_or_contrib(self, X, fallback_pred):
+        """
+        回傳 (shap_vals_1d, base_val, err_msg)
+        若 shap.TreeExplainer 失敗，自動改用 XGBoost 原生 pred_contribs 計算特徵貢獻度。
+        """
         X_num = X.astype(np.float32)
 
         if self.explainer is not None:
@@ -293,6 +252,7 @@ class HousePricePredictor:
         else:
             shap_err = self.init_shap_err or "TreeExplainer 未初始化成功"
 
+        # 備援方案：XGBoost 原生 pred_contribs（最後一欄為 bias / base value）
         try:
             booster = (
                 self.base_model.get_booster()
@@ -318,19 +278,6 @@ class HousePricePredictor:
             normalized["district"] = DISTRICT_ALIAS_MAP[normalized["district"]]
         if "building_type" in normalized and normalized["building_type"] in BUILDING_TYPE_MAP:
             normalized["building_type"] = BUILDING_TYPE_MAP[normalized["building_type"]]
-
-        for cat_key, prefix in [
-            ("district", "district_"),
-            ("building_type", "building_type_"),
-            ("main_use", "main_use_"),
-        ]:
-            val = normalized.get(cat_key)
-            if val is not None:
-                exact_col = f"{prefix}{val}"
-                other_col = f"{prefix}其他"
-                if exact_col not in self.model_features and other_col in self.model_features:
-                    normalized[cat_key] = "其他"
-
         return normalized
 
     def _align_features(self, case_dict):
@@ -347,90 +294,61 @@ class HousePricePredictor:
         for col in aligned.columns:
             if aligned[col].dtype == "bool":
                 aligned[col] = aligned[col].astype(int)
+            elif pd.api.types.is_numeric_dtype(aligned[col]):
+                aligned[col] = pd.to_numeric(aligned[col], errors="coerce").fillna(0.0)
             else:
                 aligned[col] = pd.to_numeric(aligned[col], errors="coerce").fillna(0.0)
         return aligned
 
-    def _to_price_scale(self, val):
-        if self.target_transform == "log1p":
-            return max(0.0, float(np.expm1(max(val, 0.0))))
-        return max(0.0, float(val))
-
-    def _compute_90_interval(self, X, raw_pred):
-        # 優先使用新版蒙地卡羅殘差模擬（sigma_model + standardized_residuals）
-        if (
-            self.sigma_model is not None
-            and self.standardized_residuals is not None
-            and self.global_residual_std is not None
-        ):
-            rng = np.random.default_rng(42)
-            local_sigma = float(np.exp(_safe_float(self.sigma_model.predict(X)[0], 0.0)))
-            effective_sigma = 0.7 * local_sigma + 0.3 * self.global_residual_std
-            sampled_z = rng.choice(self.standardized_residuals, size=self.n_mc, replace=True)
-
-            if self.target_transform == "log1p":
-                sim_log = np.maximum(raw_pred + sampled_z * effective_sigma, 0.0)
-                mc_prices = np.expm1(sim_log)
-                pred_point = self._to_price_scale(raw_pred)
-            else:
-                mc_prices = np.maximum(raw_pred + sampled_z * effective_sigma, 0.0)
-                pred_point = self._to_price_scale(raw_pred)
-
-            lower = max(0.0, float(np.percentile(mc_prices, (self.alpha / 2) * 100)))
-            upper = max(lower, float(np.percentile(mc_prices, (1 - self.alpha / 2) * 100)))
-            mc_mean = float(np.mean(mc_prices))
-            mc_std = float(np.std(mc_prices, ddof=1))
-            return lower, upper, (upper - lower) / 2.0, pred_point, mc_mean, mc_std
-
-        pred = self._to_price_scale(raw_pred)
-
+    def _compute_90_interval(self, X, pred):
         if self.mc_models:
             mc_vals = np.array(
-                [self._to_price_scale(_safe_float(m.predict(X)[0], np.nan)) for m in self.mc_models],
+                [_safe_float(m.predict(X)[0], np.nan) for m in self.mc_models],
                 dtype=float,
             )
             mc_vals = mc_vals[np.isfinite(mc_vals)]
             if mc_vals.size >= 2:
                 lower = max(0.0, float(np.percentile(mc_vals, 5)))
                 upper = max(lower, float(np.percentile(mc_vals, 95)))
-                return lower, upper, (upper - lower) / 2.0, pred, float(np.mean(mc_vals)), float(np.std(mc_vals, ddof=1))
+                mean_pred = float(np.mean(mc_vals))
+                return lower, upper, (upper - lower) / 2.0, mean_pred
 
         if self.sample_preds is not None and self.sample_preds.size >= 2:
             lower = max(0.0, float(np.percentile(self.sample_preds, 5)))
             upper = max(lower, float(np.percentile(self.sample_preds, 95)))
-            return lower, upper, (upper - lower) / 2.0, pred, pred, float(np.std(self.sample_preds, ddof=1))
+            return lower, upper, (upper - lower) / 2.0, pred
 
         if self.model_low is not None and self.model_high is not None:
-            y_low = self._to_price_scale(_safe_float(self.model_low.predict(X)[0], raw_pred))
-            y_high = self._to_price_scale(_safe_float(self.model_high.predict(X)[0], raw_pred))
+            y_low = _safe_float(self.model_low.predict(X)[0], pred)
+            y_high = _safe_float(self.model_high.predict(X)[0], pred)
             adj_low = y_low + self.q_score
             adj_high = y_high - self.q_score
             lower = max(0.0, min(adj_low, adj_high))
             upper = max(lower, max(adj_low, adj_high))
-            return lower, upper, (upper - lower) / 2.0, pred, pred, (upper - lower) / (2 * max(self.z_value, 1e-6))
+            return lower, upper, (upper - lower) / 2.0, pred
 
         if self.fixed_radius is not None:
             lower = max(0.0, pred - self.fixed_radius)
             upper = max(lower, pred + self.fixed_radius)
-            return lower, upper, (upper - lower) / 2.0, pred, pred, self.fixed_radius / max(self.z_value, 1e-6)
+            return lower, upper, (upper - lower) / 2.0, pred
 
         if self.fixed_std is not None:
             radius = self.z_value * self.fixed_std
             lower = max(0.0, pred - radius)
             upper = max(lower, pred + radius)
-            return lower, upper, (upper - lower) / 2.0, pred, pred, self.fixed_std
+            return lower, upper, (upper - lower) / 2.0, pred
 
         if self.residuals is not None and self.residuals.size > 0:
             radius = float(np.percentile(np.abs(self.residuals), 90))
             lower = max(0.0, pred - radius)
             upper = max(lower, pred + radius)
-            return lower, upper, (upper - lower) / 2.0, pred, pred, float(np.std(self.residuals, ddof=1))
+            return lower, upper, (upper - lower) / 2.0, pred
 
         radius = max(0.5, pred * 0.10)
         self.interval_source = "預設 ±10% 估算區間（模型檔未附帶區間參數）"
         lower = max(0.0, pred - radius)
         upper = max(lower, pred + radius)
-        return lower, upper, (upper - lower) / 2.0, pred, pred, radius / max(self.z_value, 1e-6)
+        return lower, upper, (upper - lower) / 2.0, pred
 
     def _feature_to_human(self, feature, value):
         if feature.startswith("district_"):
@@ -457,9 +375,7 @@ class HousePricePredictor:
         X = self._align_features(case_dict)
         raw_pred = _safe_float(self.base_model.predict(X)[0], 0.0)
 
-        lower_bound, upper_bound, half_width, pred, mc_mean, mc_std = self._compute_90_interval(
-            X, raw_pred
-        )
+        lower_bound, upper_bound, half_width, pred = self._compute_90_interval(X, raw_pred)
 
         pred = _safe_float(pred, 0.0)
         default_radius = max(0.5, pred * 0.10)
@@ -470,19 +386,13 @@ class HousePricePredictor:
         half_width = _safe_float(half_width, (upper_bound - lower_bound) / 2.0)
 
         explanation_lines = []
-        shap_vals, base_value, shap_err = self._get_shap_or_contrib(X, raw_pred)
+        shap_vals, base_value, shap_err = self._get_shap_or_contrib(X, pred)
 
         if shap_vals is not None:
             feature_names = X.columns
-            if self.target_transform == "log1p":
-                base_price_approx = self._to_price_scale(base_value)
-                explanation_lines.append(
-                    f"📌 模型基準單價約為 {base_price_approx:.1f} 萬 / 坪（對數基準：{base_value:.2f}），以下條件使價格進行調整："
-                )
-            else:
-                explanation_lines.append(
-                    f"📌 模型基準單價約為 {base_value:.1f} 萬 / 坪，以下條件使價格進行調整："
-                )
+            explanation_lines.append(
+                f"📌 模型基準單價約為 {base_value:.1f} 萬 / 坪，以下條件使價格進行調整："
+            )
 
             idx_sorted = np.argsort(np.abs(shap_vals))[::-1]
             shown_count = 0
@@ -496,18 +406,9 @@ class HousePricePredictor:
                     continue
                 human_text = self._feature_to_human(feat, val)
                 direction = "推升" if shap_val > 0 else "下修"
-                if self.target_transform == "log1p":
-                    # 以局部斜率將對數貢獻度近似換算為「萬/坪」影響量
-                    approx_ping_impact = abs(
-                        self._to_price_scale(base_value + shap_val) - self._to_price_scale(base_value)
-                    )
-                    explanation_lines.append(
-                        f"👉 {human_text}，使單價約 {direction} {approx_ping_impact:.1f} 萬 / 坪"
-                    )
-                else:
-                    explanation_lines.append(
-                        f"👉 {human_text}，使單價約 {direction} {abs(shap_val):.1f} 萬 / 坪"
-                    )
+                explanation_lines.append(
+                    f"👉 {human_text}，使單價約 {direction} {abs(shap_val):.1f} 萬 / 坪"
+                )
                 shown_count += 1
                 if shown_count >= 10:
                     break
@@ -519,7 +420,7 @@ class HousePricePredictor:
                 explanation_lines.append(f"（除錯原因：{shap_err}）")
 
         explanation_lines.append(
-            f"\n➡️ 綜合以上因素後，模型推估本案合理單價約為 {pred:.1f} 萬 / 坪（MC 平均：{mc_mean:.1f}，SD：{mc_std:.1f}）。"
+            f"\n➡️ 綜合以上因素後，模型推估本案合理單價約為 {pred:.1f} 萬 / 坪。"
         )
         explanation_lines.append(
             f"📊 90% 預測區間：約 {lower_bound:.1f} ～ {upper_bound:.1f} 萬 / 坪（±{half_width:.1f} 萬 / 坪，來源：{self.interval_source}）。"
@@ -527,8 +428,6 @@ class HousePricePredictor:
 
         return {
             "predicted_price": pred,
-            "mc_mean": mc_mean,
-            "mc_std": mc_std,
             "ci_90_lower": lower_bound,
             "ci_90_upper": upper_bound,
             "ci_90_radius": half_width,
