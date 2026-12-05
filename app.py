@@ -159,17 +159,12 @@ building_type = st.sidebar.selectbox(
 main_use = st.sidebar.selectbox("主要用途", ["住家用", "商業用", "住商用"])
 building_age = st.sidebar.number_input("屋齡（年）", min_value=0, max_value=80, value=20, step=1)
 
-#building_area_sqm = st.sidebar.number_input(
-#    "建物總面積（平方公尺）", min_value=10.0, max_value=500.0, value=100.0, step=1.0
-#)
-
 # 坪數與平方公尺連動參考（1 坪 ≈ 3.305785 平方公尺）
 building_area_ping = st.sidebar.number_input(
     "建物總面積（坪）", min_value=3.0, max_value=300.0, value=30.0, step=0.5
 )
 building_area_sqm = round(building_area_ping * 3.305785, 2)
 st.sidebar.caption(f"📐 換算建物總面積：{building_area_sqm:.2f} 平方公尺")
-
 
 main_area = st.sidebar.number_input("主建物面積（坪）", min_value=5.0, max_value=100.0, value=30.0, step=0.5)
 balcony_area = st.sidebar.number_input("陽台面積（坪）", min_value=0.0, max_value=20.0, value=5.0, step=0.5)
@@ -227,6 +222,10 @@ if st.session_state.result is not None:
     ci_radius = _safe_float(result.get("ci_90_radius"), (ci_upper - ci_lower) / 2.0)
     confidence_pct = int(result.get("confidence_pct", 90))
 
+    est_total_wan = pred_price * building_area_ping
+    low_total_wan = ci_lower * building_area_ping
+    high_total_wan = ci_upper * building_area_ping
+
     st.markdown("## 📝 中文估價說明")
     st.text(result.get("explanation", ""))
 
@@ -243,6 +242,10 @@ if st.session_state.result is not None:
             delta=f"±{ci_radius:.1f} 萬 / 坪",
             delta_color="off",
         )
+
+    st.caption(
+        f"💡 依建物總面積 {building_area_ping:.1f} 坪換算：預估總價約 **{est_total_wan:,.1f} 萬元**（90% 區間：{low_total_wan:,.1f} ～ {high_total_wan:,.1f} 萬元）。"
+    )
 
     st.success(
         f"💰 模型預估單價約 **{pred_price:.1f} 萬 / 坪**，"
